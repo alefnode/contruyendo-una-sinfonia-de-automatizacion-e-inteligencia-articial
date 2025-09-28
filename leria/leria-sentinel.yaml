@@ -1,0 +1,127 @@
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: leria-sentinel-pv
+  namespace: ai
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  hostPath:
+    path: /mnt/ssd2/leria/sentinel/
+    type: DirectoryOrCreate
+  volumeMode: Filesystem
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - baremetal-k3s-pro-01  # Reemplaza con el nombre real del nodo
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app: leria-sentinel
+  name: leria-sentinel-pvc
+  namespace: ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-storage
+  resources:
+    requests:
+      storage: 1Gi
+  volumeName: leria-sentinel-pv  
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: leria-sentinel
+  namespace: ai
+spec:
+  serviceName: leria-sentinel
+  replicas: 3
+  selector:
+    matchLabels:
+      name: leria-sentinel
+  template:
+    metadata:
+      labels:
+        name: leria-sentinel
+    spec:
+      initContainers:
+      - name: config
+        image: redis:7.0.0-alpine
+        command: [ "sh", "-c" ]
+        args:
+          - |
+            REDIS_PASSWORD=admin
+            nodes=leria-redis-0.leria-redis,leria-redis-1.leria-redis,leria-redis-2.leria-redis
+            echo "Looping through the redis list to see if Redis Master node is available now"
+            for i in ${nodes//,/ }
+            do
+                #MASTER=$(redis-cli --no-auth-warning --raw -h $i -a $REDIS_PASSWORD info replication | awk '{print $1}' | grep master_host: | cut -d ":" -f2)
+                MASTER=$(redis-cli --no-auth-warning --raw -h $i info replication | awk '{print $1}' | grep master_host: | cut -d ":" -f2)
+                if [ "$MASTER" == "" ]; then
+                    echo "no master info found in $i"
+                    MASTER=
+                else
+                    echo "found $MASTER. setting the configurations"
+                    break
+                fi
+            done
+            echo "Creating Sentinel configuration file"
+            cat > /etc/redis/sentinel.conf <<EOL
+            port 26379
+            sentinel monitor mymaster $MASTER 6379 2
+            sentinel resolve-hostnames yes
+            sentinel announce-hostnames yes
+            sentinel down-after-milliseconds mymaster 5000
+            sentinel failover-timeout mymaster 60000
+            sentinel parallel-syncs mymaster 1
+            sentinel auth-pass mymaster $REDIS_PASSWORD
+            EOL
+            cat /etc/redis/sentinel.conf
+        volumeMounts:
+        - name: redis-config
+          mountPath: /etc/redis/
+      containers:
+      - name: leria-sentinel
+        image: redis:7.0.0-alpine
+        command: ["redis-sentinel"]
+        args: ["/etc/redis/sentinel.conf"]
+        ports:
+        - containerPort: 26379
+          name: leria-sentinel
+        volumeMounts:
+        - name: redis-config
+          mountPath: /etc/redis/
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: leria-sentinel-pvc
+      - name: redis-config
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leria-sentinel
+  namespace: ai
+spec:
+  type: ClusterIP
+  selector:
+    name: leria-sentinel
+  ports:
+  - protocol: TCP
+    port: 26379
+    targetPort: 26379

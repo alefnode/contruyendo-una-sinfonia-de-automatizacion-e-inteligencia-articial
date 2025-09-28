@@ -1,0 +1,148 @@
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: leria-open-webui-pv
+  namespace: ai
+spec:
+  capacity:
+    storage: 200Gi
+  accessModes:
+    - ReadWriteOnce  # Solo puede ser montado por un nodo a la vez
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  hostPath:
+    path: /mnt/ssd2/leria/open-webui/
+    type: DirectoryOrCreate
+  volumeMode: Filesystem
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - baremetal-k3s-pro-01
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app: leria-open-webui
+  name: leria-open-webui-pvc
+  namespace: ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-storage
+  resources:
+    requests:
+      storage: 50Gi
+  volumeName: leria-open-webui-pv    
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leria-open-webui-deployment
+  namespace: ai
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: leria-open-webui
+  template:
+    metadata:
+      labels:
+        app: leria-open-webui
+    spec:
+      containers:
+      - env:
+        - name: WEBUI_URL
+          value: "https://leria.gal"
+        - name: WEBUI_NAME
+          value: LerIA
+        - name: OLLAMA_BASE_URLS
+          value: "http://ollama-gptoss;http://ollama-gemma3"
+        - name: DATABASE_TYPE
+          value: "postgresql"
+        - name: DATABASE_USER
+          valueFrom:
+            secretKeyRef:
+              name: leria-postgres-secret
+              key: POSTGRES_NON_ROOT_USER
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: leria-postgres-secret
+              key: POSTGRES_NON_ROOT_PASSWORD
+        - name: DATABASE_NAME
+          valueFrom:
+            secretKeyRef:
+              name: leria-postgres-secret
+              key: POSTGRES_DB
+        - name: DATABASE_URL
+          value: "postgresql://$(DATABASE_USER):$(DATABASE_PASSWORD)@leria-postgresql/$(DATABASE_NAME)"
+        - name: REDIS_URL
+          value: "redis://leria-redis-0.leria-redis:6379/0"
+        #- name: REDIS_SENTINEL_HOSTS
+        #  value: "leria-sentinel-0.leria-sentinel,leria-sentinel-1.leria-sentinel,leria-sentinel-2.leria-sentinel"
+        #- name: REDIS_SENTINEL_PORT
+        #  value: "26379"
+        - name: WEBUI_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: leria-open-webui-secret
+              key: SECRET_KEY
+        - name: ENABLE_WEBSOCKET_SUPPORT
+          value: "true"
+        - name: WEBSOCKET_MANAGER
+          value: "redis"
+        - name: WEBSOCKET_REDIS_URL
+          value: "redis://leria-redis-0.leria-redis:6379/0"
+        #- name: WEBSOCKET_SENTINEL_HOSTS
+        #  value: "leria-sentinel-0.leria-sentinel,leria-sentinel-1.leria-sentinel,leria-sentinel-2.leria-sentinel"
+        #- name: WEBSOCKET_SENTINEL_PORT
+        #  value: "26379"
+        - name:  CHROMA_HTTP_HOST
+          value: "leria-chromadb"
+        image: ghcr.io/open-webui/open-webui:0.6.31
+        name: leria-open-webui
+        ports:
+        - containerPort: 8080
+        #resources:
+        #  limits:
+        #    cpu: 1000m
+        #    memory: 1Gi
+        #  requests:
+        #    cpu: 500m
+        #    memory: 500Mi
+        tty: true
+        volumeMounts:
+        - mountPath: /app/backend/data
+          name: open-webui-volume
+      volumes:
+      - name: open-webui-volume
+        persistentVolumeClaim:
+          claimName: leria-open-webui-pvc
+      - name: leria-postgres-secret
+        secret:
+          secretName: leria-postgres-secret
+      - name: leria-open-webui-secret
+        secret:
+          secretName: leria-open-webui-secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leria-open-webui-service
+  namespace: ai
+spec:
+  ports:
+  - nodePort: 31003
+    port: 8080
+    protocol: TCP
+    targetPort: 8080
+  selector:
+    app: leria-open-webui
+  type: NodePort
+

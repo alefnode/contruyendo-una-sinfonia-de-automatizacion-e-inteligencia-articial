@@ -1,0 +1,152 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: n8n-worker-pv
+  namespace: apps
+spec:
+  capacity:
+    storage: 30Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  hostPath:
+    path: /mnt/ssd2/n8n/n8n-worker/
+    type: DirectoryOrCreate
+  volumeMode: Filesystem
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - baremetal-k3s-pro-01  # Reemplaza con el nombre real del nodo
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app: n8n-worker
+  name: n8n-worker-pvc
+  namespace: apps
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-storage
+  resources:
+    requests:
+      storage: 30Gi
+  volumeName: n8n-worker-pv  
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    name: n8n-worker
+  name: n8n-worker
+  namespace: apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      name: n8n-worker
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        name: n8n-worker
+    spec:
+      initContainers:
+        - name: volume-permissions
+          image: busybox
+          command: ["sh", "-c", "chown 1000:1000 /data"]
+          volumeMounts:
+            - name: n8n-worker-pvc
+              mountPath: /data
+      containers:
+        - command:
+            - /bin/sh
+          args:
+            - -c
+            - sleep 5; n8n worker
+          env:
+            - name: GENERIC_TIMEZONE
+              value: "Europe/Madrid"
+            - name: DB_TYPE
+              value: postgresdb
+            - name: DB_POSTGRESDB_HOST
+              value: n8n-postgresql
+            - name: DB_POSTGRESDB_PORT
+              value: "5432"
+            - name: DB_POSTGRESDB_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_DB
+            - name: DB_POSTGRESDB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_NON_ROOT_USER
+            - name: DB_POSTGRESDB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_NON_ROOT_PASSWORD
+            - name: EXECUTIONS_MODE
+              value: "queue"
+            - name: QUEUE_BULL_REDIS_PORT
+              value: "6379"
+            - name: QUEUE_BULL_REDIS_HOST
+              value: "n8n-redis-0.n8n-redis"
+            - name: QUEUE_BULL_REDIS_DB
+              value: "0"
+            - name: N8N_PROTOCOL
+              value: http
+            - name: N8N_PORT
+              value: "5678"
+            - name: N8N_HOST
+              value: "0.0.0.0"
+            - name: N8N_SECURE_COOKIE
+              value: "false"
+            - name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS
+              value: "true"
+            - name: N8N_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: n8n-secret
+                  key: N8N_ENCRYPTION_KEY
+          image: n8nio/n8n
+          name: n8n-worker
+          ports:
+            - containerPort: 5678
+          volumeMounts:
+            - mountPath: /home/node/.n8n
+              name: n8n-worker-pvc
+      restartPolicy: Always
+      volumes:
+        - name: n8n-worker-pvc
+          persistentVolumeClaim:
+            claimName: n8n-worker-pvc
+        - name: n8n-secret
+          secret:
+            secretName: n8n-secret
+        - name: postgres-secret
+          secret:
+            secretName: postgres-secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: n8n-worker
+  namespace: apps
+spec:
+  type: ClusterIP
+  selector:
+    name: n8n-worker
+  ports:
+  - protocol: TCP
+    port: 5678
+    targetPort: 5678

@@ -1,0 +1,126 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: leria-redis-pv
+  namespace: ai
+spec:
+  capacity:
+    storage: 30Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  hostPath:
+    path: /mnt/ssd2/leria/redis/
+    type: DirectoryOrCreate
+  volumeMode: Filesystem
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - baremetal-k3s-pro-01  # Reemplaza con el nombre real del nodo
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app: leria-redis
+  name: leria-redis-pvc
+  namespace: ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-storage
+  resources:
+    requests:
+      storage: 30Gi
+  volumeName: leria-redis-pv  
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: leria-redis
+  namespace: ai
+spec:
+  serviceName: leria-redis
+  replicas: 3
+  selector:
+    matchLabels:
+      name: leria-redis
+  template:
+    metadata:
+      labels:
+        name: leria-redis
+    spec:
+      initContainers:
+      - name: config
+        image: redis:7.0.0-alpine
+        command: [ "sh", "-c" ]
+        args:
+          - |
+            echo "Copying configuration file"
+            cp /tmp/redis/redis.conf /etc/redis/redis.conf            
+            if [ "$(redis-cli -h leria-sentinel -p 26379 ping)" != "PONG" ]; then
+              echo "Sentinel not found to get the master info, defaulting to leria-redis-0"
+              if [ "$(hostname)" == "leria-redis-0" ]; then
+                echo "This is leria-redis-0, No need to update config."
+              else
+                echo "This is not leria-redis-0, Updating redis.conf. finding master FQDN"
+                MASTER_FDQN=`hostname  -f | sed -e 's/leria-redis-[0-9]\./leria-redis-0./'`
+                echo "REPLICAOF $MASTER_FDQN 6379" >> /etc/redis/redis.conf
+              fi
+            else
+              echo "Sentinel found, finding master"
+              MASTER="$(redis-cli -h sentinel -p 26379 sentinel get-master-addr-by-name mymaster | grep -E '(^leria-redis-\d{1,})|([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})')"
+              echo "Master got: $MASTER, updating this in redis.conf"
+              echo "REPLICAOF $MASTER 6379" >> /etc/redis/redis.conf
+            fi
+        volumeMounts:
+        - name: redis-config
+          mountPath: /etc/redis/
+        - name: config
+          mountPath: /tmp/redis/
+      containers:
+      - name: leria-redis
+        image: redis:7.0.0-alpine
+        command: ["redis-server"]
+        args: ["/etc/redis/redis.conf"]
+        ports:
+        - containerPort: 6379
+          name: leria-redis
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: redis-config
+          mountPath: /etc/redis/
+        - name: config-acl
+          mountPath: /conf/acl/
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: leria-redis-pvc
+      - name: redis-config
+        emptyDir: {}
+      - name: config
+        configMap:
+          name: leria-redis-config
+      - name: config-acl
+        configMap:
+          name: leria-redis-acl
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leria-redis
+  namespace: ai
+spec:
+  type: ClusterIP
+  selector:
+    name: leria-redis
+  ports:
+  - protocol: TCP
+    port: 6379
+    targetPort: 6379
